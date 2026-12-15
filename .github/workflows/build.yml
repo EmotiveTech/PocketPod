@@ -1,0 +1,76 @@
+name: Build PocketPod (Native SwiftUI)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-ios:
+    name: Build Unsigned SwiftUI IPA
+    runs-on: macos-15
+    steps:
+      - name: Checkout PocketPod
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Inject Spotify Secrets
+        run: |
+          cat << 'EOF' > Sources/Secrets.swift
+          enum Secrets {
+              static let spotifyClientID = "${{ secrets.SPOTIFY_CLIENT_ID }}"
+              static let spotifyRedirectURI = "${{ secrets.SPOTIFY_REDIRECT_URI }}"
+          }
+          EOF
+
+      - name: Generate AppIcon Set from assets/launcher/icon.png
+        run: |
+          mkdir -p Sources/Assets.xcassets/AppIcon.appiconset
+          cat << 'EOF' > Sources/Assets.xcassets/Contents.json
+          { "info": { "version": 1, "author": "xcode" } }
+          EOF
+          sips -s format png -s hasAlpha false -z 1024 1024 assets/launcher/icon.png --out Sources/Assets.xcassets/AppIcon.appiconset/icon_1024.png
+          cat << 'EOF' > Sources/Assets.xcassets/AppIcon.appiconset/Contents.json
+          {
+            "images": [
+              {
+                "filename": "icon_1024.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024"
+              }
+            ],
+            "info": { "version": 1, "author": "xcode" }
+          }
+          EOF
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Unsigned .app
+        run: |
+          xcodebuild \
+            -project PocketPod.xcodeproj \
+            -scheme PocketPod \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package into PocketPod-unsigned.ipa
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -r build/Build/Products/Release-iphoneos/PocketPod.app build/ipa/Payload/
+          cd build/ipa
+          zip -r PocketPod-unsigned.ipa Payload
+
+      - name: Upload PocketPod IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketPod-iOS-IPA
+          path: build/ipa/PocketPod-unsigned.ipa
