@@ -1,4 +1,4 @@
-![PocketPod](hero.png)
+![PocketPod](pocketpod.png)
 
 # About
 
