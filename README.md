@@ -1,12 +1,8 @@
-![PocketPod](pocketpod.png)
+![PocketPod](hero.png)
 
 # About
 
 **PocketPod** brings back the classic iPod experience to modern iOS devices—built natively in **Swift & SwiftUI** with Taptic Engine click-wheel feedback, 120Hz 3D Cover Flow, pure-black OLED themes, Home Screen widgets, and Spotify integration.
-
-# NEEDED
-
-**SPOTIFY PREMIUM** is needed to be able to use the spotify features
 
 ## Roadmap
 
@@ -14,13 +10,14 @@
 - [X] Taptic Engine Click Wheel & Click Audio
 - [X] 3D Cover Flow
 - [X] Home Screen Widget (WidgetKit)
-- [X] Spotify Login, Liked Songs & Shuffle
+- [X] Spotify Login, Liked Songs, Shuffle & Custom Client ID
 - [ ] Apple Music *(In progress — no planned release date)*
-- [ ] Local .mp3 playing *(In progress - no planned release date)*
 
 # Installation
 
-Make the ipa and follow the **[Sideloading Guide](Sideloading.md)** for **SideStore**, **AltStore**, or **ESign**.
+Download the latest `PocketPod-unsigned.ipa` from the **[Actions](../../actions)** or **[Releases](../../releases)** tab and follow the **[Sideloading Guide](Sideloading.md)** for **SideStore**, **AltStore**, or **ESign**.
+
+*(Note: Pre-built `.ipa` releases use a placement Spotify Client ID. If you download a pre-built release, either fork this repo with your own Client ID or paste your own free Spotify Client ID inside **PocketPod → Settings**).*
 
 # Contribute & Build from Source
 
