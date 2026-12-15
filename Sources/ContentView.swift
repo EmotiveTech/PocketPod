@@ -20,6 +20,34 @@ enum PodMenuItem: CaseIterable {
     }
 }
 
+// MARK: - OLED accent themes
+
+enum PodAccent: Int, CaseIterable {
+    case white, green, amber, red
+
+    var name: String {
+        switch self {
+        case .white: return "Classic White"
+        case .green: return "Spotify Green"
+        case .amber: return "Retro Amber"
+        case .red:   return "U2 Red"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .white: return .white
+        case .green: return .green
+        case .amber: return .orange
+        case .red:   return .red
+        }
+    }
+
+    var next: PodAccent {
+        PodAccent(rawValue: (rawValue + 1) % PodAccent.allCases.count) ?? .white
+    }
+}
+
 // MARK: - Content view
 
 struct ContentView: View {
@@ -27,10 +55,32 @@ struct ContentView: View {
 
     @State private var screenMode: PodScreenMode = .menu
     @State private var selectedIndex = 0
-    @State private var hapticsOn = HapticClickManager.shared.hapticsEnabled
-    @State private var soundOn = HapticClickManager.shared.clickSoundEnabled
+
+    // These keys must match what HapticClickManager reads from UserDefaults.
+    @AppStorage("haptics_enabled") private var hapticsOn = true
+    @AppStorage("sound_enabled") private var soundOn = true
+    @AppStorage("wheel_sensitivity") private var wheelSensitivity = 1   // 0 Low, 1 Normal, 2 High
+    @AppStorage("oled_accent_index") private var accentIndex = 0
 
     private let menuItems = PodMenuItem.allCases
+
+    private var accent: PodAccent {
+        PodAccent(rawValue: accentIndex) ?? .white
+    }
+
+    private var currentAccent: Color { accent.color }
+
+    private var wheelStepAngle: Double {
+        switch wheelSensitivity {
+        case 0:  return 22.0   // Low
+        case 2:  return 9.0    // High
+        default: return 14.0   // Normal
+        }
+    }
+
+    private var needsLogin: Bool {
+        !spotify.isAuthenticated && screenMode != .settings
+    }
 
     var body: some View {
         ZStack {
@@ -48,6 +98,7 @@ struct ContentView: View {
                     .padding(.top, 12)
 
                 ClickWheelView(
+                    stepAngle: wheelStepAngle,
                     onScroll: handleScroll,
                     onSelect: handleSelect,
                     onMenu: handleMenu,
@@ -78,21 +129,19 @@ struct ContentView: View {
         }
     }
 
-    private var needsLogin: Bool {
-        !spotify.isAuthenticated && screenMode != .settings
-    }
-
     private var statusBar: some View {
         HStack {
             Text("PocketPod")
                 .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(currentAccent)
             Spacer()
             Image(systemName: spotify.isPlaying ? "play.fill" : "pause.fill")
                 .font(.system(size: 10))
+                .foregroundStyle(currentAccent)
             Image(systemName: "battery.100")
                 .font(.system(size: 12))
+                .foregroundStyle(.white)
         }
-        .foregroundStyle(.white)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(Color(white: 0.12))
@@ -109,7 +158,7 @@ struct ContentView: View {
             Text("Press Center Button to Sign In")
                 .font(.caption)
                 .foregroundStyle(.gray)
-            Button("Custom Client ID Settings") {
+            Button("Settings & Custom Client ID") {
                 screenMode = .settings
             }
             .font(.caption2)
@@ -146,7 +195,7 @@ struct ContentView: View {
                 .foregroundStyle(idx == selectedIndex ? .black : .white)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(idx == selectedIndex ? Color.white : Color.black)
+                .background(idx == selectedIndex ? currentAccent : Color.black)
             }
             Spacer()
         }
@@ -174,7 +223,7 @@ struct ContentView: View {
                         .foregroundStyle(idx == selectedIndex ? .black : .white)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
-                        .background(idx == selectedIndex ? Color.white : Color.black)
+                        .background(idx == selectedIndex ? currentAccent : Color.black)
                     }
                 }
             }
@@ -208,7 +257,7 @@ struct ContentView: View {
                     .lineLimit(1)
                 Text(spotify.currentTrack?.albumName ?? "")
                     .font(.system(size: 11))
-                    .foregroundStyle(.gray.opacity(0.8))
+                    .foregroundStyle(currentAccent.opacity(0.85))
                     .lineLimit(1)
             }
             Spacer()
@@ -219,36 +268,76 @@ struct ContentView: View {
     }
 
     private var settingsView: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle("Taptic Engine Clicks", isOn: $hapticsOn)
-                .font(.system(size: 13, weight: .semibold))
-                .onChange(of: hapticsOn) { _, val in
-                    HapticClickManager.shared.hapticsEnabled = val
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("Taptic Engine Clicks", isOn: $hapticsOn)
+                    .font(.system(size: 13, weight: .semibold))
+                    .tint(currentAccent)
+
+                Toggle("Wheel Click Sound", isOn: $soundOn)
+                    .font(.system(size: 13, weight: .semibold))
+                    .tint(currentAccent)
+
+                HStack {
+                    Text("Wheel Sensitivity")
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    Picker("", selection: $wheelSensitivity) {
+                        Text("Low").tag(0)
+                        Text("Normal").tag(1)
+                        Text("High").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 155)
                 }
 
-            Toggle("Wheel Click Sound", isOn: $soundOn)
-                .font(.system(size: 13, weight: .semibold))
-                .onChange(of: soundOn) { _, val in
-                    HapticClickManager.shared.clickSoundEnabled = val
+                HStack {
+                    Text("OLED Theme")
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    Button(accent.name) {
+                        accentIndex = accent.next.rawValue
+                    }
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(currentAccent)
                 }
 
-            Divider().background(Color(white: 0.25))
+                Divider().background(Color(white: 0.25))
 
-            Text("Custom Spotify Client ID (Optional)")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(.gray)
+                Text("Custom Spotify Client ID (Optional)")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.gray)
 
-            TextField("Leave blank to use built-in ID", text: $spotify.customClientID)
-                .font(.system(size: 12, design: .monospaced))
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .padding(6)
-                .background(Color(white: 0.14))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                TextField("Leave blank to use built-in ID", text: $spotify.customClientID)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(6)
+                    .background(Color(white: 0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
 
-            Spacer()
+                if spotify.isAuthenticated {
+                    HStack {
+                        Button("Refresh Library") {
+                            Task { await spotify.fetchLikedSongs() }
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.green)
+
+                        Spacer()
+
+                        Button("Sign Out") {
+                            spotify.logout()
+                            screenMode = .menu
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.red)
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .padding(12)
         }
-        .padding(12)
         .foregroundStyle(.white)
         .background(Color.black)
     }
@@ -258,9 +347,9 @@ struct ContentView: View {
     private func handleScroll(_ delta: Int) {
         let count: Int
         switch screenMode {
-        case .menu:                    count = menuItems.count
-        case .likedSongs, .coverFlow:  count = spotify.tracks.count
-        case .nowPlaying, .settings:   return
+        case .menu:                   count = menuItems.count
+        case .likedSongs, .coverFlow: count = spotify.tracks.count
+        case .nowPlaying, .settings:  return
         }
         guard count > 0 else { return }
         selectedIndex = min(max(selectedIndex + delta, 0), count - 1)
