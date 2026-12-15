@@ -63,6 +63,7 @@ jobs:
 
       - name: Build Unsigned .app
         run: |
+          set -o pipefail
           xcodebuild \
             -project PocketPod.xcodeproj \
             -scheme PocketPod \
@@ -72,7 +73,12 @@ jobs:
             ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee xcodebuild.log || {
+              echo "=== COMPILER ERRORS ==="
+              grep -n -C 2 "error:" xcodebuild.log || tail -n 40 xcodebuild.log
+              exit 1
+            }
+
 
       - name: Package into PocketPod-unsigned.ipa
         run: |
