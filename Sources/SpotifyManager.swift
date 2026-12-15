@@ -204,3 +204,4 @@ final class SpotifyManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             .replacingOccurrences(of: "=", with: "")
     }
 }
+
