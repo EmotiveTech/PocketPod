@@ -1,10 +1,5 @@
 name: Build PocketPod (Native SwiftUI)
 
-on:
-  workflow_dispatch:
-  push:
-    branches: [ main ]
-
 jobs:
   build-ios:
     name: Build Unsigned SwiftUI IPA
