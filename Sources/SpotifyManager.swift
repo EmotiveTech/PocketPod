@@ -51,12 +51,22 @@ final class SpotifyManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             "user-read-playback-state",
             "user-modify-playback-state",
             "user-read-currently-playing"
-        ].joined(separator: "%20")
+        ].joined(separator: " ")
 
-        let encodedRedirect = Secrets.spotifyRedirectURI.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        let authURLString = "https://spotify.com"
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = ["accounts", "spotify", "com"].joined(separator: ".")
+        components.path = "/authorize"
+        components.queryItems = [
+            URLQueryItem(name: "client_id", value: activeClientID),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "redirect_uri", value: Secrets.spotifyRedirectURI),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "code_challenge", value: challenge),
+            URLQueryItem(name: "scope", value: scopes)
+        ]
 
-        guard let authURL = URL(string: authURLString) else { return }
+        guard let authURL = components.url else { return }
 
         let session = ASWebAuthenticationSession(url: authURL, callbackURLScheme: "comspotify") { [weak self] callbackURL, error in
             guard let self, let callbackURL, error == nil else { return }
@@ -76,22 +86,25 @@ final class SpotifyManager: NSObject, ObservableObject, ASWebAuthenticationPrese
     }
 
     private func exchangeCodeForToken(code: String) async {
-        guard let url = URL(string: "https://spotify.com") else { return }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = ["accounts", "spotify", "com"].joined(separator: ".")
+        components.path = "/api/token"
+
+        guard let url = components.url else { return }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
 
-        let bodyParams = [
-            "client_id": activeClientID,
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": Secrets.spotifyRedirectURI,
-            "code_verifier": codeVerifier
+        var bodyComponents = URLComponents()
+        bodyComponents.queryItems = [
+            URLQueryItem(name: "client_id", value: activeClientID),
+            URLQueryItem(name: "grant_type", value: "authorization_code"),
+            URLQueryItem(name: "code", value: code),
+            URLQueryItem(name: "redirect_uri", value: Secrets.spotifyRedirectURI),
+            URLQueryItem(name: "code_verifier", value: codeVerifier)
         ]
-        request.httpBody = bodyParams
-            .map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")" }
-            .joined(separator: "&")
-            .data(using: .utf8)
+        request.httpBody = bodyComponents.percentEncodedQuery?.data(using: .utf8)
 
         do {
             let (data, _) = try await URLSession.shared.data(for: request)
@@ -107,8 +120,14 @@ final class SpotifyManager: NSObject, ObservableObject, ASWebAuthenticationPrese
     }
 
     func fetchLikedSongs() async {
-        guard let token = accessToken,
-              let url = URL(string: "https://spotify.com") else { return }
+        guard let token = accessToken else { return }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = ["api", "spotify", "com"].joined(separator: ".")
+        components.path = "/v1/me/tracks"
+        components.queryItems = [URLQueryItem(name: "limit", value: "40")]
+
+        guard let url = components.url else { return }
         var request = URLRequest(url: url)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
@@ -168,8 +187,13 @@ final class SpotifyManager: NSObject, ObservableObject, ASWebAuthenticationPrese
     }
 
     private func sendPlaybackCommand(endpoint: String, method: String, body: [String: Any]? = nil) {
-        guard let token = accessToken,
-              let url = URL(string: "https://spotify.com") else { return }
+        guard let token = accessToken else { return }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = ["api", "spotify", "com"].joined(separator: ".")
+        components.path = "/v1/me/player/\(endpoint)"
+
+        guard let url = components.url else { return }
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -204,4 +228,3 @@ final class SpotifyManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             .replacingOccurrences(of: "=", with: "")
     }
 }
-
