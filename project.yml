@@ -1,0 +1,70 @@
+name: PocketPod
+options:
+  bundleIdPrefix: co.pocketpod
+  deploymentTarget:
+    iOS: "17.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    TARGETED_DEVICE_FAMILY: "1"
+
+targets:
+  PocketPod:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    dependencies:
+      - target: PocketPodWidget
+    entitlements:
+      path: PocketPod.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.co.pocketpod.shared
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: PocketPod
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        UILaunchScreen:
+          UIColorName: ""
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        CFBundleURLTypes:
+          - CFBundleURLName: co.pocketpod.spotify
+            CFBundleURLSchemes:
+              - comspotify
+        LSApplicationQueriesSchemes:
+          - spotify
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: co.pocketpod.app
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGN_ENTITLEMENTS: PocketPod.entitlements
+
+  PocketPodWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: WidgetExtension
+    entitlements:
+      path: PocketPodWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.co.pocketpod.shared
+    info:
+      path: WidgetInfo.plist
+      properties:
+        CFBundleDisplayName: PocketPod Widget
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: co.pocketpod.app.widget
+        INFOPLIST_FILE: WidgetInfo.plist
+        CODE_SIGN_ENTITLEMENTS: PocketPodWidget.entitlements
