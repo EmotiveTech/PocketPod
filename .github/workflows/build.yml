@@ -1,7 +1,7 @@
 name: Build PocketPod (Native SwiftUI)
 
 on:
-    workflow_dispatch:
+  workflow_dispatch:
 
 jobs:
   build-ios:
@@ -16,6 +16,7 @@ jobs:
 
       - name: Inject Spotify Secrets
         run: |
+          mkdir -p Sources
           cat << 'EOF' > Sources/Secrets.swift
           enum Secrets {
               static let spotifyClientID = "${{ secrets.SPOTIFY_CLIENT_ID }}"
@@ -23,13 +24,24 @@ jobs:
           }
           EOF
 
-      - name: Generate AppIcon Set from assets/launcher/icon.png
+      - name: Generate AppIcon Set
         run: |
           mkdir -p Sources/Assets.xcassets/AppIcon.appiconset
           cat << 'EOF' > Sources/Assets.xcassets/Contents.json
           { "info": { "version": 1, "author": "xcode" } }
           EOF
-          sips -s format png -s hasAlpha false -z 1024 1024 assets/launcher/icon.png --out Sources/Assets.xcassets/AppIcon.appiconset/icon_1024.png
+          if [ -f "assets/launcher/icon.png" ]; then
+            sips -s format png -s hasAlpha false -z 1024 1024 assets/launcher/icon.png --out Sources/Assets.xcassets/AppIcon.appiconset/icon_1024.png
+          else
+            python3 -c '
+          import zlib, struct
+          w, h = 1024, 1024
+          raw = b"".join(b"\x00" + b"\x11\x11\x11" * w for _ in range(h))
+          def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+          open("Sources/Assets.xcassets/AppIcon.appiconset/icon_1024.png", "wb").write(png)
+          '
+          fi
           cat << 'EOF' > Sources/Assets.xcassets/AppIcon.appiconset/Contents.json
           {
             "images": [
