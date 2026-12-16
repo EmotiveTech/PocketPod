@@ -3,8 +3,7 @@ import AuthenticationServices
 import CryptoKit
 import WidgetKit
 import UIKit
-
-// MARK: - Model
+@preconcurrency import SpotifyiOS
 
 struct TrackItem: Identifiable, Hashable {
     let id: String
@@ -15,43 +14,31 @@ struct TrackItem: Identifiable, Hashable {
     let uri: String
 }
 
-// MARK: - Manager
-
 @MainActor
-final class SpotifyManager: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
-
-    // MARK: Published state
-
+final class SpotifyManager: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding, SPTAppRemoteDelegate, SPTAppRemotePlayerStateDelegate {
     @Published var isAuthenticated = false
     @Published var tracks: [TrackItem] = []
     @Published var currentTrack: TrackItem?
     @Published var isPlaying = false
     @Published var statusMessage = ""
     @Published var customClientID: String {
-        didSet { UserDefaults.standard.set(customClientID, forKey: Keys.customClientID) }
+        didSet { UserDefaults.standard.set(customClientID, forKey: "custom_spotify_client_id") }
     }
 
-    // MARK: Private state
-
-    private enum Keys {
-        static let customClientID = "custom_spotify_client_id"
-        static let accessToken = "spotify_access_token"
-        static let refreshToken = "spotify_refresh_token"
-    }
-
-    private enum Host {
-        static let accounts = "accounts.spotify.com"
-        static let api = "api.spotify.com"
-    }
-
+    // Web API token (library) and App Remote token (playback) are kept apart,
+    // because the token Spotify returns for playback cannot read your library.
     private var accessToken: String? {
-        didSet { UserDefaults.standard.set(accessToken, forKey: Keys.accessToken) }
+        didSet { UserDefaults.standard.set(accessToken, forKey: "spotify_access_token") }
     }
     private var refreshToken: String? {
-        didSet { UserDefaults.standard.set(refreshToken, forKey: Keys.refreshToken) }
+        didSet { UserDefaults.standard.set(refreshToken, forKey: "spotify_refresh_token") }
+    }
+    private var remoteToken: String? {
+        didSet { UserDefaults.standard.set(remoteToken, forKey: "spotify_remote_token") }
     }
     private var codeVerifier = ""
-    private var authSession: ASWebAuthenticationSession?
+    private var pendingTrackURI: String?
+    private var wakeSpotifyIfConnectFails = false
     private let sharedDefaults = UserDefaults(suiteName: "group.co.pocketpod.shared")
 
     var activeClientID: String {
@@ -59,19 +46,50 @@ final class SpotifyManager: NSObject, ObservableObject, ASWebAuthenticationPrese
         return trimmed.isEmpty ? Secrets.spotifyClientID : trimmed
     }
 
-    // MARK: Init
+    private lazy var appRemote: SPTAppRemote = {
+        let redirect = URL(string: Secrets.spotifyRedirectURI) ?? URL(string: "comspotify://co.pocketpod")!
+        let config = SPTConfiguration(clientID: activeClientID, redirectURL: redirect)
+        let remote = SPTAppRemote(configuration: config, logLevel: .error)
+        remote.delegate = self
+        return remote
+    }()
 
     override init() {
-        self.customClientID = UserDefaults.standard.string(forKey: Keys.customClientID) ?? ""
-        self.accessToken = UserDefaults.standard.string(forKey: Keys.accessToken)
-        self.refreshToken = UserDefaults.standard.string(forKey: Keys.refreshToken)
+        let defaults = UserDefaults.standard
+        customClientID = defaults.string(forKey: "custom_spotify_client_id") ?? ""
+        accessToken = defaults.string(forKey: "spotify_access_token")
+        refreshToken = defaults.string(forKey: "spotify_refresh_token")
+        remoteToken = defaults.string(forKey: "spotify_remote_token")
         super.init()
+
+        NotificationCenter.default.addObserver(self, selector: #selector(appBecameActive),
+                                               name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(appWillResignActive),
+                                               name: UIApplication.willResignActiveNotification, object: nil)
 
         if accessToken != nil || refreshToken != nil {
             isAuthenticated = true
             Task { await restoreSessionAndFetch() }
         }
     }
+
+    // MARK: - App lifecycle
+
+    @objc private func appBecameActive() {
+        if isAuthenticated { connectRemote() }
+    }
+
+    @objc private func appWillResignActive() {
+        if appRemote.isConnected { appRemote.disconnect() }
+    }
+
+    private func connectRemote() {
+        guard !appRemote.isConnected, let token = remoteToken ?? accessToken else { return }
+        appRemote.connectionParameters.accessToken = token
+        appRemote.connect()
+    }
+
+    // MARK: - Login
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         UIApplication.shared.connectedScenes
@@ -80,275 +98,265 @@ final class SpotifyManager: NSObject, ObservableObject, ASWebAuthenticationPrese
             .first { $0.isKeyWindow } ?? ASPresentationAnchor()
     }
 
-    // MARK: Session
-
-    func restoreSessionAndFetch() async {
-        _ = await refreshAccessToken()
-        if accessToken != nil {
-            await fetchLikedSongs()
-        }
-    }
-
-    func logout() {
-        accessToken = nil
-        refreshToken = nil
-        tracks = []
-        currentTrack = nil
-        isPlaying = false
-        isAuthenticated = false
-    }
-
     func login() {
         codeVerifier = generateCodeVerifier()
-        let challenge = generateCodeChallenge(from: codeVerifier)
         let scopes = [
+            "app-remote-control",
             "user-library-read",
             "user-read-playback-state",
             "user-modify-playback-state",
             "user-read-currently-playing"
         ].joined(separator: " ")
 
-        guard let authURL = makeURL(host: Host.accounts, path: "/authorize", query: [
+        guard var components = URLComponents(string: spotifyURL("accounts", "/authorize")) else { return }
+        components.queryItems = [
             URLQueryItem(name: "client_id", value: activeClientID),
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "redirect_uri", value: Secrets.spotifyRedirectURI),
             URLQueryItem(name: "code_challenge_method", value: "S256"),
-            URLQueryItem(name: "code_challenge", value: challenge),
+            URLQueryItem(name: "code_challenge", value: generateCodeChallenge(from: codeVerifier)),
             URLQueryItem(name: "scope", value: scopes)
-        ]) else { return }
+        ]
+        guard let authURL = components.url else { return }
 
         let session = ASWebAuthenticationSession(url: authURL, callbackURLScheme: "comspotify") { [weak self] callbackURL, error in
-            Task { @MainActor in
-                guard let self else { return }
-                self.authSession = nil
-                if let callbackURL, error == nil {
-                    self.handleRedirectURL(callbackURL)
-                } else if let error, (error as? ASWebAuthenticationSessionError)?.code != .canceledLogin {
-                    self.statusMessage = "Login failed"
-                }
-            }
+            guard let callbackURL, error == nil else { return }
+            Task { @MainActor in self?.handleRedirectURL(callbackURL) }
         }
         session.presentationContextProvider = self
-        session.prefersEphemeralWebBrowserSession = false
-        authSession = session   // keep a strong reference so it isn't deallocated mid-login
         session.start()
     }
 
     func handleRedirectURL(_ url: URL) {
+        // Coming back from the Spotify app
+        if let params = appRemote.authorizationParameters(from: url) {
+            if let token = params[SPTAppRemoteAccessTokenKey] {
+                remoteToken = token
+                connectRemote()
+                return
+            }
+            if let message = params[SPTAppRemoteErrorDescriptionKey] {
+                statusMessage = message
+                return
+            }
+        }
+
+        // Coming back from the web login
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let code = components.queryItems?.first(where: { $0.name == "code" })?.value else { return }
-        Task { await exchangeCodeForToken(code: code) }
+        Task {
+            let ok = await requestToken([
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": Secrets.spotifyRedirectURI,
+                "code_verifier": codeVerifier
+            ])
+            if ok {
+                isAuthenticated = true
+                await fetchLikedSongs()
+                connectRemote()
+            } else {
+                statusMessage = "Login failed"
+            }
+        }
     }
 
-    // MARK: Tokens
+    private func requestToken(_ fields: [String: String]) async -> Bool {
+        guard let url = URL(string: spotifyURL("accounts", "/api/token")) else { return false }
+        var body = URLComponents()
+        body.queryItems = [URLQueryItem(name: "client_id", value: activeClientID)]
+            + fields.map { URLQueryItem(name: $0.key, value: $0.value) }
 
-    private func exchangeCodeForToken(code: String) async {
-        let json = await requestToken([
-            URLQueryItem(name: "client_id", value: activeClientID),
-            URLQueryItem(name: "grant_type", value: "authorization_code"),
-            URLQueryItem(name: "code", value: code),
-            URLQueryItem(name: "redirect_uri", value: Secrets.spotifyRedirectURI),
-            URLQueryItem(name: "code_verifier", value: codeVerifier)
-        ])
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body.percentEncodedQuery?.data(using: .utf8)
 
-        guard let json, applyTokens(json) else {
-            statusMessage = "Login failed"
-            return
-        }
-        isAuthenticated = true
-        statusMessage = ""
-        await fetchLikedSongs()
+        guard let (data, _) = try? await URLSession.shared.data(for: request),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = json["access_token"] as? String else { return false }
+        accessToken = token
+        if let next = json["refresh_token"] as? String { refreshToken = next }
+        return true
     }
 
     @discardableResult
     func refreshAccessToken() async -> Bool {
         guard let refreshToken else { return false }
-        let json = await requestToken([
-            URLQueryItem(name: "client_id", value: activeClientID),
-            URLQueryItem(name: "grant_type", value: "refresh_token"),
-            URLQueryItem(name: "refresh_token", value: refreshToken)
-        ])
-        guard let json else { return false }
-        return applyTokens(json)
+        return await requestToken(["grant_type": "refresh_token", "refresh_token": refreshToken])
     }
 
-    private func requestToken(_ items: [URLQueryItem]) async -> [String: Any]? {
-        guard let url = makeURL(host: Host.accounts, path: "/api/token") else { return nil }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+    func restoreSessionAndFetch() async {
+        await refreshAccessToken()
+        await fetchLikedSongs()
+        connectRemote()
+    }
 
-        var body = URLComponents()
-        body.queryItems = items
-        request.httpBody = body.percentEncodedQuery?.data(using: .utf8)
+    func logout() {
+        if appRemote.isConnected { appRemote.disconnect() }
+        accessToken = nil
+        refreshToken = nil
+        remoteToken = nil
+        pendingTrackURI = nil
+        tracks = []
+        currentTrack = nil
+        isPlaying = false
+        isAuthenticated = false
+    }
+
+    // MARK: - Library
+
+    func fetchLikedSongs() async {
+        await fetchLikedSongs(retryOnExpiry: true)
+    }
+
+    private func fetchLikedSongs(retryOnExpiry: Bool) async {
+        guard let token = accessToken,
+              let url = URL(string: spotifyURL("api", "/v1/me/tracks?limit=50")) else { return }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
         guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    }
-
-    private func applyTokens(_ json: [String: Any]) -> Bool {
-        guard let token = json["access_token"] as? String else { return false }
-        accessToken = token
-        if let newRefresh = json["refresh_token"] as? String {
-            refreshToken = newRefresh
+              let status = (response as? HTTPURLResponse)?.statusCode else {
+            statusMessage = "No connection"
+            return
         }
-        return true
-    }
-
-    // MARK: Library
-
-    func fetchLikedSongs(retryOnUnauthorized: Bool = true) async {
-        guard let request = apiRequest(path: "/v1/me/tracks", query: [URLQueryItem(name: "limit", value: "50")]) else { return }
-
-        guard let (data, response) = try? await URLSession.shared.data(for: request) else { return }
-
-        if (response as? HTTPURLResponse)?.statusCode == 401 {
-            if retryOnUnauthorized, await refreshAccessToken() {
-                await fetchLikedSongs(retryOnUnauthorized: false)
-            }
+        if status == 401, retryOnExpiry, await refreshAccessToken() {
+            await fetchLikedSongs(retryOnExpiry: false)
+            return
+        }
+        guard status == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = json["items"] as? [[String: Any]] else {
+            statusMessage = "Spotify error \(status)"
             return
         }
 
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let items = json["items"] as? [[String: Any]] else { return }
-
-        tracks = items.compactMap(Self.parseTrack)
+        tracks = items.compactMap { entry -> TrackItem? in
+            guard let track = entry["track"] as? [String: Any],
+                  let id = track["id"] as? String,
+                  let name = track["name"] as? String,
+                  let uri = track["uri"] as? String else { return nil }
+            let artists = track["artists"] as? [[String: Any]]
+            let album = track["album"] as? [String: Any]
+            let images = album?["images"] as? [[String: Any]]
+            let art = images?.first?["url"] as? String
+            return TrackItem(
+                id: id,
+                title: name,
+                artist: artists?.first?["name"] as? String ?? "Unknown Artist",
+                albumName: album?["name"] as? String ?? "Unknown Album",
+                albumArtURL: art.flatMap { URL(string: $0) },
+                uri: uri
+            )
+        }
         if currentTrack == nil { currentTrack = tracks.first }
     }
 
-    private static func parseTrack(_ entry: [String: Any]) -> TrackItem? {
-        guard let track = entry["track"] as? [String: Any],
-              let id = track["id"] as? String,
-              let name = track["name"] as? String,
-              let uri = track["uri"] as? String,
-              let artists = track["artists"] as? [[String: Any]],
-              let album = track["album"] as? [String: Any],
-              let images = album["images"] as? [[String: Any]] else { return nil }
-
-        return TrackItem(
-            id: id,
-            title: name,
-            artist: artists.first?["name"] as? String ?? "Unknown Artist",
-            albumName: album["name"] as? String ?? "Unknown Album",
-            albumArtURL: (images.first?["url"] as? String).flatMap(URL.init),
-            uri: uri
-        )
-    }
-
-    // MARK: Playback
+    // MARK: - Playback
 
     func play(track: TrackItem) {
         currentTrack = track
         isPlaying = true
-        saveWidgetState(title: track.title, artist: track.artist, isPlaying: true)
-        Task { await playOnActiveDevice(uri: track.uri) }
-    }
+        saveWidgetState()
 
-    private func playOnActiveDevice(uri: String) async {
-        // Pick the active device, else a phone, else the first available one.
-        var targetDeviceID: String?
-        if let devReq = apiRequest(path: "/v1/me/player/devices"),
-           let (data, _) = try? await URLSession.shared.data(for: devReq),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let devices = json["devices"] as? [[String: Any]] {
-            let active = devices.first { ($0["is_active"] as? Bool) == true }
-            let phone = devices.first { ($0["type"] as? String)?.lowercased() == "smartphone" }
-            targetDeviceID = (active ?? phone ?? devices.first)?["id"] as? String
-        }
-
-        var query: [URLQueryItem] = []
-        if let targetDeviceID {
-            query.append(URLQueryItem(name: "device_id", value: targetDeviceID))
-        }
-
-        if let playReq = apiRequest(path: "/v1/me/player/play", method: "PUT", query: query, body: ["uris": [uri]]),
-           let (_, response) = try? await URLSession.shared.data(for: playReq),
-           let http = response as? HTTPURLResponse,
-           http.statusCode == 200 || http.statusCode == 204 {
-            statusMessage = ""
+        if appRemote.isConnected {
+            appRemote.playerAPI?.play(track.uri, callback: nil)
             return
         }
-
-        // Fallback: Spotify is suspended in the background, or the account can't use the
-        // Web API player. Open the track directly in the Spotify app instead.
-        if let deepLink = URL(string: uri) {
-            await UIApplication.shared.open(deepLink)
+        // Try a quiet connection first; open Spotify only if that fails.
+        pendingTrackURI = track.uri
+        wakeSpotifyIfConnectFails = true
+        if remoteToken ?? accessToken != nil {
+            connectRemote()
+        } else {
+            wakeSpotify()
         }
+    }
+
+    private func wakeSpotify() {
+        wakeSpotifyIfConnectFails = false
+        appRemote.authorizeAndPlayURI(pendingTrackURI ?? "", completionHandler: { [weak self] installed in
+            guard !installed else { return }
+            Task { @MainActor in self?.statusMessage = "Install the Spotify app" }
+        })
     }
 
     func togglePlayPause() {
+        guard appRemote.isConnected else {
+            if let currentTrack { play(track: currentTrack) }
+            return
+        }
         isPlaying.toggle()
-        if let currentTrack {
-            saveWidgetState(title: currentTrack.title, artist: currentTrack.artist, isPlaying: isPlaying)
-        }
-        sendPlaybackCommand(endpoint: isPlaying ? "play" : "pause", method: "PUT")
-    }
-
-    func nextTrack() {
-        if let current = currentTrack,
-           let idx = tracks.firstIndex(of: current),
-           tracks.indices.contains(idx + 1) {
-            play(track: tracks[idx + 1])
+        if isPlaying {
+            appRemote.playerAPI?.resume(nil)
         } else {
-            sendPlaybackCommand(endpoint: "next", method: "POST")
+            appRemote.playerAPI?.pause(nil)
         }
+        saveWidgetState()
     }
 
-    func previousTrack() {
-        if let current = currentTrack,
-           let idx = tracks.firstIndex(of: current),
-           tracks.indices.contains(idx - 1) {
-            play(track: tracks[idx - 1])
+    func nextTrack() { step(by: 1) }
+
+    func previousTrack() { step(by: -1) }
+
+    private func step(by offset: Int) {
+        if let currentTrack, let index = tracks.firstIndex(of: currentTrack),
+           tracks.indices.contains(index + offset) {
+            play(track: tracks[index + offset])
+        } else if offset > 0 {
+            appRemote.playerAPI?.skip(toNext: nil)
         } else {
-            sendPlaybackCommand(endpoint: "previous", method: "POST")
+            appRemote.playerAPI?.skip(toPrevious: nil)
         }
     }
 
-    private func sendPlaybackCommand(endpoint: String, method: String, body: [String: Any]? = nil) {
-        guard let request = apiRequest(path: "/v1/me/player/\(endpoint)", method: method, body: body) else { return }
-        URLSession.shared.dataTask(with: request).resume()
+    // MARK: - Spotify delegates
+
+    nonisolated func appRemoteDidEstablishConnection(_ appRemote: SPTAppRemote) {
+        Task { @MainActor in
+            statusMessage = ""
+            wakeSpotifyIfConnectFails = false
+            self.appRemote.playerAPI?.delegate = self
+            self.appRemote.playerAPI?.subscribe(toPlayerState: nil)
+            if let uri = pendingTrackURI {
+                pendingTrackURI = nil
+                self.appRemote.playerAPI?.play(uri, callback: nil)
+            }
+        }
     }
 
-    // MARK: Widget
+    nonisolated func appRemote(_ appRemote: SPTAppRemote, didFailConnectionAttemptWithError error: Error?) {
+        Task { @MainActor in
+            if wakeSpotifyIfConnectFails { wakeSpotify() }
+        }
+    }
 
-    private func saveWidgetState(title: String, artist: String, isPlaying: Bool) {
-        sharedDefaults?.set(title, forKey: "widget_track_title")
-        sharedDefaults?.set(artist, forKey: "widget_track_artist")
+    nonisolated func appRemote(_ appRemote: SPTAppRemote, didDisconnectWithError error: Error?) {}
+
+    nonisolated func playerStateDidChange(_ playerState: SPTAppRemotePlayerState) {
+        let paused = playerState.isPaused
+        let uri = playerState.track.uri
+        Task { @MainActor in
+            isPlaying = !paused
+            if let match = tracks.first(where: { $0.uri == uri }) { currentTrack = match }
+            saveWidgetState()
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func spotifyURL(_ subdomain: String, _ path: String) -> String {
+        "https://" + [subdomain, "spotify", "com"].joined(separator: ".") + path
+    }
+
+    private func saveWidgetState() {
+        guard let currentTrack else { return }
+        sharedDefaults?.set(currentTrack.title, forKey: "widget_track_title")
+        sharedDefaults?.set(currentTrack.artist, forKey: "widget_track_artist")
         sharedDefaults?.set(isPlaying, forKey: "widget_is_playing")
         WidgetCenter.shared.reloadAllTimelines()
     }
-
-    // MARK: Request helpers
-
-    private func makeURL(host: String, path: String, query: [URLQueryItem] = []) -> URL? {
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = host
-        components.path = path
-        if !query.isEmpty { components.queryItems = query }
-        return components.url
-    }
-
-    /// Builds an authorized request against the Spotify Web API.
-    private func apiRequest(path: String,
-                            method: String = "GET",
-                            query: [URLQueryItem] = [],
-                            body: [String: Any]? = nil) -> URLRequest? {
-        guard let token = accessToken,
-              let url = makeURL(host: Host.api, path: path, query: query) else { return nil }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = method
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        if let body {
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        }
-        return request
-    }
-
-    // MARK: PKCE
 
     private func generateCodeVerifier() -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
