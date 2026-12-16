@@ -17,6 +17,8 @@ targets:
       - path: Sources
     dependencies:
       - target: PocketPodWidget
+      - framework: Frameworks/SpotifyiOS.xcframework
+        embed: true
     entitlements:
       path: PocketPod.entitlements
       properties:
@@ -44,6 +46,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: co.pocketpod.app
         INFOPLIST_FILE: Info.plist
         CODE_SIGN_ENTITLEMENTS: PocketPod.entitlements
+        OTHER_LDFLAGS: "$(inherited) -ObjC"
 
   PocketPodWidget:
     type: app-extension
